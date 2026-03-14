@@ -20,6 +20,7 @@ test.describe("WebAuthn FIDO2 Support", () => {
         env: {
           ...process.env,
           E2E_USER_DATA_DIR: userDataDir,
+          E2E_TESTING: "true",
         },
         timeout: 30000,
       });
@@ -27,7 +28,7 @@ test.describe("WebAuthn FIDO2 Support", () => {
       const page = await electronApp.firstWindow({ timeout: 30000 });
       await page.waitForLoadState("domcontentloaded");
 
-      const hasPKC = await page.evaluate(() => globalThis.PublicKeyCredential !== undefined);
+      const hasPKC = await page.evaluate(() => typeof globalThis.PublicKeyCredential !== "undefined");
       expect(hasPKC).toBe(true);
 
       const hasCreate = await page.evaluate(() => typeof navigator.credentials?.create === "function");

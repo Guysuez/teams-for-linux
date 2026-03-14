@@ -12,12 +12,10 @@
 
 function init(config, ipcRenderer) {
   if (process.platform !== "linux") {
-    console.debug("[WEBAUTHN] Skipping: not Linux");
     return;
   }
 
   if (!config?.auth?.webauthn?.enabled) {
-    console.debug("[WEBAUTHN] Skipping: auth.webauthn.enabled is not true");
     return;
   }
 
@@ -72,7 +70,6 @@ function init(config, ipcRenderer) {
     // check that should be handled natively, not routed to fido2-tools which
     // would immediately trigger device discovery and a PIN dialog.
     if (options.mediation === "conditional") {
-      console.debug("[WEBAUTHN] Skipping conditional mediation (passkey autofill)");
       return originalGet(options);
     }
 
@@ -202,8 +199,6 @@ function serializeGetOptions(publicKey) {
 
 /**
  * Reconstruct a PublicKeyCredential-shaped object from IPC response.
- * We cannot create real PublicKeyCredential instances, but the shape
- * is sufficient for login.microsoftonline.com's JavaScript to process.
  */
 function reconstructCreateResponse(data) {
   const rawId = base64urlToBuffer(data.rawId);

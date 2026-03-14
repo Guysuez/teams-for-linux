@@ -12,9 +12,6 @@
  * Strategy C ("modal-dialog"): Fallback — BrowserWindow modal attached to
  *   the parent window. Same security properties as A (isolated context).
  *   Known issue: may flash and close during page transitions.
- *
- * Strategy B ("dom-inject") was removed — it injected the PIN into the Teams
- * page DOM where contextIsolation is false, exposing it to third-party scripts.
  */
 
 const { BrowserWindow, ipcMain } = require("electron");
@@ -36,12 +33,12 @@ function requestPinPreCollect(parentWindow) {
       height: 220,
       modal: false,
       frame: true,
-      parent: null, // standalone, not modal — avoids parent navigation issues
+      parent: null, // standalone, not modal
       show: false,
       resizable: false,
       alwaysOnTop: true,
       autoHideMenuBar: true,
-      title: "Security Key PIN — Strategy A (pre-collect)",
+      title: "Security Key PIN",
       webPreferences: {
         preload: path.join(__dirname, "pinDialogPreload.js"),
         contextIsolation: true,
@@ -75,9 +72,7 @@ function requestPinPreCollect(parentWindow) {
       ipcMain.removeListener("webauthn:pin-cancel", onCancel);
     };
 
-    // Receive PIN from the PIN dialog when user submits the form
     ipcMain.on("webauthn:pin-submit", onSubmit);
-    // Receive cancellation from the PIN dialog when user clicks Cancel or closes the window
     ipcMain.on("webauthn:pin-cancel", onCancel);
 
     win.on("closed", () => {
@@ -91,20 +86,14 @@ function requestPinPreCollect(parentWindow) {
     win.once("ready-to-show", () => {
       win.show();
       win.focus();
-      console.info("[WEBAUTHN:PIN] Strategy A: window shown and focused");
     });
     win.loadFile(path.join(__dirname, "pinDialog.html"));
   });
 }
 
-// Strategy B (dom-inject) was removed — it injected the PIN input into the
-// Teams page DOM where contextIsolation is false, exposing the PIN to any
-// JavaScript running in that context (Microsoft's login scripts, etc.).
-
 /**
  * Strategy C: Original modal BrowserWindow approach.
  * Opens a modal dialog attached to the parent window.
- * Known issue: may flash and close during page transitions.
  *
  * @param {BrowserWindow|null} parentWindow
  * @returns {Promise<string>}
@@ -121,7 +110,7 @@ function requestPinModal(parentWindow) {
       show: false,
       resizable: false,
       autoHideMenuBar: true,
-      title: "Security Key PIN — Strategy C (modal-dialog)",
+      title: "Security Key PIN",
       webPreferences: {
         preload: path.join(__dirname, "pinDialogPreload.js"),
         contextIsolation: true,
@@ -155,9 +144,7 @@ function requestPinModal(parentWindow) {
       ipcMain.removeListener("webauthn:pin-cancel", onCancel);
     };
 
-    // Receive PIN from the PIN dialog when user submits the form
     ipcMain.on("webauthn:pin-submit", onSubmit);
-    // Receive cancellation from the PIN dialog when user clicks Cancel or closes the window
     ipcMain.on("webauthn:pin-cancel", onCancel);
 
     win.on("closed", () => {
@@ -170,7 +157,6 @@ function requestPinModal(parentWindow) {
 
     win.once("ready-to-show", () => {
       win.show();
-      console.info("[WEBAUTHN:PIN] Strategy C: modal window shown");
     });
     win.loadFile(path.join(__dirname, "pinDialog.html"));
   });

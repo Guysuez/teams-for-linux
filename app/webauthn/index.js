@@ -5,7 +5,7 @@
  *
  * Two-layer interception:
  * Layer 1 (preload): webauthnOverride.js patches navigator.credentials in the
- *   main frame via the preload script. This works because contextIsolation is false.
+ *   main frame via the preload script.
  * Layer 2 (frame injection): This module injects the override into subframes
  *   (iframes) where the preload doesn't run. Microsoft's login page loads in
  *   the main frame but the WebAuthn ceremony may be triggered from a child frame.
@@ -41,7 +41,7 @@ function isAllowedOrigin(origin) {
 
 /**
  * Collect PIN using a fallback chain of strategies.
- * Tries A (pre-collect) → B (dom-inject) → C (modal-dialog).
+ * Tries A (pre-collect) → B (modal-dialog).
  *
  * @param {Electron.WebContents} sender
  * @returns {Promise<string>}
@@ -125,10 +125,6 @@ async function handleWebauthnRequest(operation, event, options) {
  * Inject the WebAuthn override into a subframe if it's a Microsoft login origin.
  * Called from did-frame-finish-load for non-main frames.
  *
- * The injected script patches navigator.credentials in the frame's context and
- * uses window.parent.postMessage to relay WebAuthn calls to the main frame,
- * where the preload's ipcRenderer forwards them to the main process.
- *
  * @param {Electron.WebFrameMain} wf - The subframe to inject into
  */
 function injectIntoFrame(wf) {
@@ -147,7 +143,6 @@ function injectIntoFrame(wf) {
 
   // The injected script patches navigator.credentials in the frame and uses
   // postMessage to communicate with the parent frame (which has ipcRenderer).
-  // The parent preload listens for these messages and relays them via IPC.
   wf.executeJavaScript(String.raw`
     (function() {
       if (window.__webauthnOverrideInjected) return;
@@ -163,7 +158,7 @@ function injectIntoFrame(wf) {
         const CHUNK = 8192;
         let bin = "";
         for (let i = 0; i < bytes.length; i += CHUNK) bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-        return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       }
 
       function b64urlToBuf(s) {
@@ -264,10 +259,6 @@ async function initialize(mainWindow) {
 
   // Handle assertion requests from renderer
   ipcMain.handle("webauthn:get", (event, options) => handleWebauthnRequest("get", event, options));
-
-  // Set up postMessage relay: listen for webauthn-request messages from subframes.
-  // The preload adds this listener in the main frame's context.
-  // This is wired up via a message listener in the preload (see webauthnOverride.js).
 
   // Inject override into login subframes as they load (Layer 2).
   if (mainWindow) {

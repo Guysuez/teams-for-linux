@@ -17,68 +17,75 @@ const { base64urlEncode, base64urlDecode, generateClientDataJSON, sanitizeForFid
 const execFileAsync = promisify(execFile);
 
 /**
- * Run a fido2 command with stdin input and optional PIN support.
- * Uses spawn (not exec/shell) to avoid command injection.
- *
- * PIN handling: when spawned without a terminal, fido2-tools fall back to
- * reading the PIN from stdin (prompt on stderr). This function detects the
- * PIN prompt on stderr and calls pinCallback to collect it from the user.
+ * Run a fido2 command with stdin input and explicit PIN support (-p).
  *
  * @param {string} cmd - Command to run
- * @param {string[]} args - Command arguments
- * @param {string} input - Stdin input (credential parameters)
+ * @param {string[]} baseArgs - Base command arguments (without device or -p)
+ * @param {string} device - Device path
+ * @param {string[]} inputLines - Stdin header lines
+ * @param {string[]} credIds - Credential IDs for assertion
  * @param {number} timeoutMs - Process timeout in milliseconds
- * @param {Function|null} pinCallback - Async function that returns PIN string, or null if no PIN expected
+ * @param {string|null} pin - PIN string, or null if no PIN needed
  */
-function spawnFido2(cmd, args, input, timeoutMs, pinCallback) {
+function spawnFido2(cmd, baseArgs, device, inputLines, credIds, timeoutMs, pin = null) {
+  const finalArgs = [...baseArgs];
+  if (pin !== null) {
+    finalArgs.push("-p");
+  }
+  finalArgs.push(device);
+  
+  // Construct stdin: Hash, RP ID, [User ID], [PIN], [Cred IDs]
+  const allLines = [...inputLines];
+  if (pin !== null) {
+    allLines.push(pin);
+  }
+  
+  if (credIds && credIds.length > 0) {
+    allLines.push(...credIds);
+  }
+  
+  const input = allLines.join("\n") + "\n";
+
   return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { timeout: timeoutMs });
+    const proc = spawn(cmd, finalArgs);
     let stdout = "";
     let stderr = "";
-    let pinHandled = false;
     let rejected = false;
 
-    proc.stdout.on("data", (data) => { stdout += data.toString(); });
+    const timeout = setTimeout(() => {
+      if (!rejected) {
+        rejected = true;
+        proc.kill("SIGKILL");
+        reject(new Error(`${cmd} timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+
+    proc.stdout.on("data", (data) => {
+      stdout += data.toString();
+    });
 
     proc.stderr.on("data", (data) => {
-      const chunk = data.toString();
-      stderr += chunk;
-
-      // Detect PIN prompt from fido2-tools: "Enter PIN for /dev/hidrawN:"
-      if (!pinHandled && pinCallback && chunk.includes("Enter PIN for")) {
-        pinHandled = true;
-        console.info("[WEBAUTHN] PIN prompt detected on stderr, collecting PIN via callback");
-        pinCallback()
-          .then((pin) => {
-            console.info("[WEBAUTHN] Writing PIN to fido2-tools stdin");
-            proc.stdin.write(pin + "\n");
-          })
-          .catch((err) => {
-            console.warn("[WEBAUTHN] PIN callback failed:", err.message);
-            rejected = true;
-            proc.kill("SIGTERM");
-            reject(new Error("NotAllowedError: PIN entry cancelled by user"));
-          });
-      }
+      stderr += data.toString();
     });
 
     proc.on("close", (code) => {
+      clearTimeout(timeout);
       if (rejected) return;
       if (code === 0) {
         resolve({ stdout });
       } else {
-        reject(new Error(`${cmd} exited with code ${code}: ${stderr.trim()}`));
+        const errorMsg = `${cmd} exited with code ${code}: ${stderr.trim()}`;
+        reject(new Error(errorMsg));
       }
     });
 
     proc.on("error", (err) => {
+      clearTimeout(timeout);
       if (!rejected) reject(err);
     });
 
-    // Write credential parameters to stdin.
-    // Do NOT end stdin — fido2-tools will read PIN from stdin if needed.
-    // The process exits naturally once the FIDO2 operation completes.
     proc.stdin.write(input);
+    proc.stdin.end();
   });
 }
 
@@ -115,7 +122,7 @@ async function discoverDevices() {
   try {
     const { stdout } = await execFileAsync("fido2-token", ["-L"]);
     // fido2-token -L output: "/dev/hidraw11: vendor=0x1050, product=0x0407 (...)"
-    // The device path has a trailing colon that must be stripped (validated by rlavriv).
+    // The device path has a trailing colon that must be stripped.
     return stdout
       .trim()
       .split("\n")
@@ -126,14 +133,12 @@ async function discoverDevices() {
       })
       .filter(Boolean);
   } catch (err) {
-    console.error("[WEBAUTHN] Failed to discover FIDO2 devices:", err.message);
     return [];
   }
 }
 
 /**
  * Resolve the first connected FIDO2 device, or throw.
- * v1 limitation: only the first device is used. Multi-device selection is a future enhancement.
  * @returns {Promise<string>} Device path
  */
 async function resolveDevice() {
@@ -146,8 +151,6 @@ async function resolveDevice() {
 
 /**
  * Map a COSE algorithm number to fido2-cred type string.
- * @param {number} alg - COSE algorithm identifier
- * @returns {string|null} fido2-tools type string or null if unsupported
  */
 function coseAlgToFido2Type(alg) {
   const map = { [-7]: "es256", [-35]: "es384", [-257]: "rs256", [-8]: "eddsa" };
@@ -155,11 +158,7 @@ function coseAlgToFido2Type(alg) {
 }
 
 /**
- * Prepare clientDataJSON and its SHA-256 hash from challenge and origin.
- * @param {string} type - "webauthn.create" or "webauthn.get"
- * @param {string} challenge - base64url-encoded challenge
- * @param {string} origin - Request origin
- * @returns {{ clientDataJSON: Buffer, clientDataHash: Buffer }}
+ * Prepare clientDataJSON and its SHA-256 hash.
  */
 function prepareClientData(type, challenge, origin) {
   const challengeBytes = base64urlDecode(challenge);
@@ -169,17 +168,11 @@ function prepareClientData(type, challenge, origin) {
 }
 
 /**
- * Select the best supported algorithm from pubKeyCredParams and add the -t flag.
- * Returns the chosen COSE algorithm number, or -7 (ES256) if none specified.
- * Throws NotSupportedError if params are provided but none are supported.
- *
- * @param {Array|undefined} pubKeyCredParams
- * @param {string[]} args - fido2-cred args to push -t into
- * @returns {number} COSE algorithm identifier
+ * Select best algorithm or default to ES256 (-7).
  */
 function selectAlgorithm(pubKeyCredParams, args) {
   if (!pubKeyCredParams || pubKeyCredParams.length === 0) {
-    return -7; // default ES256
+    return -7;
   }
   for (const param of pubKeyCredParams) {
     const fido2Type = coseAlgToFido2Type(param.alg);
@@ -188,89 +181,63 @@ function selectAlgorithm(pubKeyCredParams, args) {
       return param.alg;
     }
   }
-  throw new Error("NotSupportedError: No supported public-key algorithm in pubKeyCredParams");
-}
-
-/**
- * Build fido2-cred args from authenticator selection options.
- * @param {object|undefined} authSel - authenticatorSelection from WebAuthn options
- * @returns {string[]} args array
- */
-function buildCredArgs(authSel) {
-  const args = ["-M", "-h"];
-  if (authSel?.residentKey === "required") {
-    args.push("-r");
-  }
-  // Only add -v for "required" per WebAuthn spec; "preferred" should not force UV.
-  if (authSel?.userVerification === "required") {
-    args.push("-v");
-  }
-  return args;
+  return -7;
 }
 
 /**
  * Create a FIDO2 credential using a hardware security key.
- *
- * @param {object} options - WebAuthn create options (serialized from renderer)
- * @param {string} options.challenge - base64url-encoded challenge
- * @param {string} options.rpId - Relying party ID
- * @param {string} options.rpName - Relying party name
- * @param {string} options.userId - base64url-encoded user ID
- * @param {string} options.userName - User name
- * @param {string} options.origin - Request origin
- * @param {number} [options.timeout] - Timeout in seconds
- * @param {object} [options.authenticatorSelection] - Authenticator requirements
- * @param {Array} [options.pubKeyCredParams] - Allowed algorithms
- * @param {Function|null} [options.pinCallback] - Async function that returns PIN string
- * @returns {Promise<object>} Credential creation result
  */
 async function createCredential(options) {
   const device = await resolveDevice();
-  console.info("[WEBAUTHN] createCredential: device=%s, rpId=%s, userVerification=%s",
-    device, options.rpId, options.authenticatorSelection?.userVerification);
-
   const { clientDataJSON, clientDataHash } = prepareClientData("webauthn.create", options.challenge, options.origin);
 
-  // fido2-tools expect standard base64, not hex (validated by rlavriv).
-  const input = [
-    clientDataHash.toString("base64"),
+  // We use hex input with -h flag for compatibility.
+  const inputLines = [
+    clientDataHash.toString("hex"),
     sanitizeForFido2(options.rpId),
     sanitizeForFido2(options.userName),
-    base64urlDecode(options.userId).toString("base64"),
-  ].join("\n") + "\n";
+    Buffer.from(base64urlDecode(options.userId)).toString("hex"),
+  ];
 
-  const args = buildCredArgs(options.authenticatorSelection);
-  const chosenAlg = selectAlgorithm(options.pubKeyCredParams, args);
-  args.push(device);
-
-  const timeoutMs = (options.timeout || 60) * 1000;
-  // Always pass PIN callback — spawnFido2 only uses it when prompted.
-  const { stdout } = await spawnFido2(
-    "fido2-cred", args, input, timeoutMs,
-    options.pinCallback || null,
-  );
-
-  const lines = stdout.trim().split("\n");
-  // fido2-cred v1.16.0+ echoes back the first two input lines (clientDataHash + rpId)
-  // before the credential data (validated by rlavriv on Arch Linux).
-  // Detect echoed input by checking if the second line matches rpId.
-  const echoOffset = lines.length > 2 && lines[1] === sanitizeForFido2(options.rpId) ? 2 : 0;
-  const dataLines = lines.slice(echoOffset);
-  if (dataLines.length < 4) {
-    throw new Error(`NotAllowedError: Unexpected fido2-cred output format. Expected at least 4 data lines, got ${dataLines.length}.`);
+  const args = ["-M", "-h"];
+  if (options.authenticatorSelection?.residentKey === "required") {
+    args.push("-r");
   }
 
-  // Validated field order (fido2-tools v1.16.0): fmt, authData, credId, signature, x509
+  const chosenAlg = selectAlgorithm(options.pubKeyCredParams, args);
+
+  const needsPin = options.authenticatorSelection?.userVerification === "required";
+  if (needsPin) {
+    args.push("-v");
+  }
+
+  let pin = null;
+  if (needsPin && options.pinCallback) {
+    try {
+      pin = await options.pinCallback();
+    } catch (err) {
+      throw new Error("NotAllowedError: PIN entry cancelled by user");
+    }
+  }
+
+  const timeoutMs = (options.timeout || 60) * 1000;
+  const { stdout } = await spawnFido2("fido2-cred", args, device, inputLines, [], timeoutMs, pin);
+
+  const lines = stdout.trim().split("\n");
+  // fido2-cred v1.16.0+ echoes back the first two input lines
+  const echoOffset = lines.length > 2 && lines[1] === sanitizeForFido2(options.rpId) ? 2 : 0;
+  const dataLines = lines.slice(echoOffset);
+
+  if (dataLines.length < 4) {
+    throw new Error("NotAllowedError: Unexpected fido2-cred output format");
+  }
+
   const fmt = dataLines[0].trim();
   const authData = Buffer.from(dataLines[1], "base64");
   const credId = Buffer.from(dataLines[2], "base64");
   const signature = Buffer.from(dataLines[3], "base64");
-  const x5c = dataLines.length >= 5
-    ? Buffer.from(dataLines[4], "base64")
-    : null;
+  const x5c = dataLines.length >= 5 ? Buffer.from(dataLines[4], "base64") : null;
 
-  // Build a proper CBOR-encoded attestation object.
-  // The attestation object is a CBOR map: { fmt, attStmt, authData }.
   const attStmt = fmt === "none"
     ? {}
     : {
@@ -294,86 +261,64 @@ async function createCredential(options) {
 
 /**
  * Get an assertion from a hardware security key.
- *
- * @param {object} options - WebAuthn get options (serialized from renderer)
- * @param {string} options.challenge - base64url-encoded challenge
- * @param {string} options.rpId - Relying party ID
- * @param {string} options.origin - Request origin
- * @param {Array} [options.allowCredentials] - Allowed credential descriptors
- * @param {string} [options.userVerification] - User verification requirement
- * @param {number} [options.timeout] - Timeout in seconds
- * @param {Function|null} [options.pinCallback] - Async function that returns PIN string
- * @returns {Promise<object>} Assertion result
  */
 async function getAssertion(options) {
   const device = await resolveDevice();
-  console.info("[WEBAUTHN] getAssertion: device=%s, rpId=%s, userVerification=%s, allowCredentials=%d",
-    device, options.rpId, options.userVerification, options.allowCredentials?.length || 0);
-
   const { clientDataJSON, clientDataHash } = prepareClientData("webauthn.get", options.challenge, options.origin);
 
-  // fido2-tools expect standard base64, not hex (same as createCredential).
-  const inputLines = [clientDataHash.toString("base64"), sanitizeForFido2(options.rpId)];
-
+  const headerLines = [clientDataHash.toString("hex"), sanitizeForFido2(options.rpId)];
+  const credIds = [];
   if (options.allowCredentials && options.allowCredentials.length > 0) {
     for (const cred of options.allowCredentials) {
-      inputLines.push(base64urlDecode(cred.id).toString("base64"));
+      credIds.push(Buffer.from(base64urlDecode(cred.id)).toString("hex"));
     }
   }
 
-  const input = inputLines.join("\n") + "\n";
-
-  // -r enables resident/discoverable credential mode (required for Microsoft
-  // Entra ID FIDO2 sign-in with YubiKeys). Validated by rlavriv on fido2-tools 1.16.0.
-  // -h (hmac-secret) is intentionally omitted — it prevents resident assertions
-  // from working without an explicit credential ID.
-  const args = ["-G", "-r"];
-
-  // Only add -v for "required" per WebAuthn spec; "preferred" should not force UV.
-  if (options.userVerification === "required") {
+  // -r enables resident/discoverable credential mode
+  const args = ["-G", "-h", "-r"];
+  const needsPin = options.userVerification === "required" || options.userVerification === "preferred";
+  if (needsPin) {
     args.push("-v");
   }
 
-  args.push(device);
-  console.info("[WEBAUTHN] getAssertion: running fido2-assert with args:", args.filter(a => !a.startsWith("/dev")).join(" "));
+  let pin = null;
+  if (needsPin && options.pinCallback) {
+    try {
+      pin = await options.pinCallback();
+    } catch (err) {
+      throw new Error("NotAllowedError: PIN entry cancelled by user");
+    }
+  }
 
   const timeoutMs = (options.timeout || 60) * 1000;
-  // Always pass PIN callback — spawnFido2 only uses it when prompted.
-  const { stdout } = await spawnFido2(
-    "fido2-assert", args, input, timeoutMs,
-    options.pinCallback || null,
-  );
+  const { stdout } = await spawnFido2("fido2-assert", args, device, headerLines, credIds, timeoutMs, pin);
 
   const lines = stdout.trim().split("\n");
-  // fido2-assert may echo back input lines like fido2-cred does.
-  // Detect echoed input by checking if the second line matches our rpId.
-  // This is defensive — needs further validation with more fido2-tools versions.
   const echoOffset = lines.length > 2 && lines[1] === sanitizeForFido2(options.rpId) ? 2 : 0;
   const dataLines = lines.slice(echoOffset);
+
   if (dataLines.length < 2) {
-    throw new Error(`NotAllowedError: Unexpected fido2-assert output format. Expected at least 2 lines, got ${dataLines.length}.`);
+    throw new Error("NotAllowedError: Unexpected fido2-assert output format");
   }
 
   const authData = Buffer.from(dataLines[0], "base64");
-  const assertSignature = Buffer.from(dataLines[1], "base64");
+  const signature = Buffer.from(dataLines[1], "base64");
   let credentialId;
   if (dataLines.length >= 3) {
     credentialId = base64urlEncode(Buffer.from(dataLines[2], "base64"));
-  } else if (options.allowCredentials?.length === 1) {
+  } else if (options.allowCredentials && options.allowCredentials.length === 1) {
     credentialId = options.allowCredentials[0].id;
   } else {
-    throw new Error("NotAllowedError: fido2-assert did not return a credential ID and multiple credentials were allowed");
+    throw new Error("NotAllowedError: fido2-assert did not return a credential ID");
   }
-  const userHandle = dataLines.length >= 4
-    ? base64urlEncode(Buffer.from(dataLines[3], "base64"))
-    : null;
+  const userHandle = dataLines.length >= 4 ? base64urlEncode(Buffer.from(dataLines[3], "base64")) : null;
 
   return {
     credentialId,
     rawId: credentialId,
     authenticatorData: base64urlEncode(authData),
     clientDataJson: base64urlEncode(clientDataJSON),
-    signature: base64urlEncode(assertSignature),
+    signature: base64urlEncode(signature),
     userHandle,
     type: "public-key",
   };
