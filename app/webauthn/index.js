@@ -260,6 +260,7 @@ async function initialize(mainWindow) {
   // Handle assertion requests from renderer
   ipcMain.handle("webauthn:get", (event, options) => handleWebauthnRequest("get", event, options));
 
+<<<<<<< HEAD
   // Inject override into login subframes as they load (Layer 2).
   if (mainWindow) {
     mainWindow.webContents.on("did-frame-finish-load", (_event, isMainFrame, frameProcessId, frameRoutingId) => {
@@ -273,6 +274,24 @@ async function initialize(mainWindow) {
     });
     console.info("[WEBAUTHN] Frame injection listener registered");
   }
+=======
+    if (!isAllowedOrigin(origin)) {
+      console.warn("[WEBAUTHN] Blocked get request from unexpected origin");
+      return { success: false, error: "SecurityError: origin not allowed" };
+    }
+
+    console.debug("[WEBAUTHN] Processing get assertion request");
+
+    try {
+      const pinCallback = createPinCallback(event.sender);
+      const result = await fido2Backend.getAssertion({ ...options, origin, pinCallback });
+      return { success: true, data: result };
+    } catch (err) {
+      console.error("[WEBAUTHN] Get assertion failed:", err?.message || err);
+      return { success: false, error: err.message };
+    }
+  });
+>>>>>>> 859cf3c (fix(webauthn): handle rpId/uv defaults for assertions)
 
   initialized = true;
   console.info("[WEBAUTHN] Hardware security key support initialized");

@@ -186,9 +186,12 @@ function serializeCreateOptions(publicKey) {
 function serializeGetOptions(publicKey) {
   return {
     challenge: bufferToBase64url(publicKey.challenge),
-    rpId: publicKey.rpId || "",
+    // If rpId is omitted by the relying party, fall back to the current frame hostname.
+    // This mirrors browser behavior where rpId defaults to the origin's effective domain.
+    rpId: publicKey.rpId || globalThis.location?.hostname || "",
     timeout: publicKey.timeout ? Math.floor(publicKey.timeout / 1000) : 60,
-    userVerification: publicKey.userVerification || "preferred",
+    // Preserve RP-provided intent. Do not force "preferred" when missing.
+    userVerification: publicKey.userVerification,
     allowCredentials: (publicKey.allowCredentials || []).map((c) => ({
       id: bufferToBase64url(c.id),
       type: c.type,
