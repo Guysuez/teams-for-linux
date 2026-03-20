@@ -204,14 +204,10 @@ async function createCredential(options) {
     args.push("-r");
   }
 
-<<<<<<< HEAD
   const chosenAlg = selectAlgorithm(options.pubKeyCredParams, args);
 
   const needsPin = options.authenticatorSelection?.userVerification === "required";
   if (needsPin) {
-=======
-  if (options.authenticatorSelection?.userVerification === "required") {
->>>>>>> 859cf3c (fix(webauthn): handle rpId/uv defaults for assertions)
     args.push("-v");
   }
 
@@ -278,18 +274,10 @@ async function getAssertion(options) {
     }
   }
 
-<<<<<<< HEAD
   // -r enables resident/discoverable credential mode
   const args = ["-G", "-h", "-r"];
   const needsPin = options.userVerification === "required" || options.userVerification === "preferred";
   if (needsPin) {
-=======
-  const input = inputLines.join("\n") + "\n";
-
-  const args = ["-G", "-h"];
-
-  if (options.userVerification === "required") {
->>>>>>> 859cf3c (fix(webauthn): handle rpId/uv defaults for assertions)
     args.push("-v");
   }
 
