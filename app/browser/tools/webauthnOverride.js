@@ -73,7 +73,7 @@ function init(config, ipcRenderer) {
       return originalGet(options);
     }
 
-    console.info("[WEBAUTHN] Intercepting credentials.get() from", globalThis.location.origin);
+    console.info("[WEBAUTHN:OVERRIDE] Intercepting credentials.get() from", globalThis.location.origin);
 
     try {
       const serialized = serializeGetOptions(options.publicKey);
@@ -84,7 +84,6 @@ function init(config, ipcRenderer) {
         throw mapError(result.error);
       }
 
-      console.info("[WEBAUTHN] credentials.get() succeeded");
       return reconstructGetResponse(result.data);
     } catch (err) {
       console.error("[WEBAUTHN] credentials.get() error:", err.message);

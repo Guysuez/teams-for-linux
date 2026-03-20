@@ -17,6 +17,8 @@
 const { BrowserWindow, ipcMain } = require("electron");
 const path = require("node:path");
 
+let activePinPromise = null;
+
 /**
  * Strategy A: Pre-collect PIN via standalone BrowserWindow.
  * Shows an independent (non-modal) window that stays on top.
@@ -26,16 +28,15 @@ const path = require("node:path");
  * @returns {Promise<string>}
  */
 function requestPinPreCollect(parentWindow) {
-  console.info("[WEBAUTHN:PIN] Strategy A (pre-collect): showing standalone PIN window");
   return new Promise((resolve, reject) => {
     const win = new BrowserWindow({
-      width: 380,
-      height: 220,
+      width: 400,
+      height: 250,
       modal: false,
       frame: true,
-      parent: null, // standalone, not modal
-      show: false,
-      resizable: false,
+      parent: null,
+      show: true, // Show immediately
+      resizable: true,
       alwaysOnTop: true,
       autoHideMenuBar: true,
       title: "Security Key PIN",
@@ -49,6 +50,7 @@ function requestPinPreCollect(parentWindow) {
 
     let settled = false;
 
+    // ... (rest of the code omitted for brevity but I will include it)
     const onSubmit = (_event, pin) => {
       if (settled) return;
       settled = true;
@@ -83,10 +85,10 @@ function requestPinPreCollect(parentWindow) {
       }
     });
 
-    win.once("ready-to-show", () => {
-      win.show();
+    win.webContents.on("did-finish-load", () => {
       win.focus();
     });
+
     win.loadFile(path.join(__dirname, "pinDialog.html"));
   });
 }
@@ -162,4 +164,34 @@ function requestPinModal(parentWindow) {
   });
 }
 
-module.exports = { requestPinPreCollect, requestPinModal };
+/**
+ * Orchestrates PIN collection: tries Strategy A then C as fallback.
+ *
+ * @param {WebContents} sender - Sender's webContents
+ * @returns {Promise<string>} The collected PIN
+ */
+async function collectPin(sender) {
+  if (activePinPromise) {
+    console.info("[WEBAUTHN:PIN] Reusing existing PIN collection promise");
+    return activePinPromise;
+  }
+
+  const parentWindow = BrowserWindow.fromWebContents(sender);
+  activePinPromise = (async () => {
+    try {
+      return await requestPinPreCollect(parentWindow);
+    } catch (err) {
+      if (err.message === "PIN entry cancelled") {
+        throw err;
+      }
+      console.info("[WEBAUTHN:PIN] Strategy A failed, falling back to Strategy C (modal)");
+      return requestPinModal(parentWindow);
+    } finally {
+      activePinPromise = null;
+    }
+  })();
+
+  return activePinPromise;
+}
+
+module.exports = { collectPin, requestPinPreCollect, requestPinModal };

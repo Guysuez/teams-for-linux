@@ -16,6 +16,9 @@ const { base64urlEncode, base64urlDecode, generateClientDataJSON, sanitizeForFid
 
 const execFileAsync = promisify(execFile);
 
+// Queue to serialize access to the hardware security key
+let deviceAccessQueue = Promise.resolve();
+
 /**
  * Run a fido2 command with stdin input and explicit PIN support (-p).
  *
@@ -28,65 +31,72 @@ const execFileAsync = promisify(execFile);
  * @param {string|null} pin - PIN string, or null if no PIN needed
  */
 function spawnFido2(cmd, baseArgs, device, inputLines, credIds, timeoutMs, pin = null) {
-  const finalArgs = [...baseArgs];
-  if (pin !== null) {
-    finalArgs.push("-p");
-  }
-  finalArgs.push(device);
-  
-  // Construct stdin: Hash, RP ID, [User ID], [PIN], [Cred IDs]
-  const allLines = [...inputLines];
-  if (pin !== null) {
-    allLines.push(pin);
-  }
-  
-  if (credIds && credIds.length > 0) {
-    allLines.push(...credIds);
-  }
-  
-  const input = allLines.join("\n") + "\n";
+  const run = () => {
+    const finalArgs = [...baseArgs];
+    if (pin !== null) {
+      finalArgs.push("-p");
+    }
+    finalArgs.push(device);
+    
+    const trimmedPin = pin ? pin.trim() : null;
+    const allLines = [...inputLines];
+    if (trimmedPin !== null) {
+      allLines.push(trimmedPin);
+    }
+    
+    if (credIds && credIds.length > 0) {
+      allLines.push(...credIds);
+    }
+    
+    const input = allLines.join("\n") + "\n";
 
-  return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, finalArgs);
-    let stdout = "";
-    let stderr = "";
-    let rejected = false;
+    return new Promise((resolve, reject) => {
+      const proc = spawn(cmd, finalArgs);
+      let stdout = "";
+      let stderr = "";
+      let rejected = false;
 
-    const timeout = setTimeout(() => {
-      if (!rejected) {
-        rejected = true;
-        proc.kill("SIGKILL");
-        reject(new Error(`${cmd} timed out after ${timeoutMs}ms`));
-      }
-    }, timeoutMs);
+      const timeout = setTimeout(() => {
+        if (!rejected) {
+          rejected = true;
+          proc.kill("SIGKILL");
+          reject(new Error(`${cmd} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
 
-    proc.stdout.on("data", (data) => {
-      stdout += data.toString();
+      proc.stdout.on("data", (data) => {
+        stdout += data.toString();
+      });
+
+      proc.stderr.on("data", (data) => {
+        const chunk = data.toString();
+        stderr += chunk;
+      });
+
+      proc.on("close", (code) => {
+        clearTimeout(timeout);
+        if (rejected) return;
+        if (code === 0) {
+          resolve({ stdout });
+        } else {
+          const errorMsg = `${cmd} exited with code ${code}: ${stderr.trim()}`;
+          reject(new Error(errorMsg));
+        }
+      });
+
+      proc.on("error", (err) => {
+        clearTimeout(timeout);
+        if (!rejected) reject(err);
+      });
+
+      proc.stdin.write(input);
+      proc.stdin.end();
     });
+  };
 
-    proc.stderr.on("data", (data) => {
-      stderr += data.toString();
-    });
-
-    proc.on("close", (code) => {
-      clearTimeout(timeout);
-      if (rejected) return;
-      if (code === 0) {
-        resolve({ stdout });
-      } else {
-        const errorMsg = `${cmd} exited with code ${code}: ${stderr.trim()}`;
-        reject(new Error(errorMsg));
-      }
-    });
-
-    proc.on("error", (err) => {
-      clearTimeout(timeout);
-      if (!rejected) reject(err);
-    });
-
-    proc.stdin.write(input);
-    proc.stdin.end();
-  });
+  const currentTask = deviceAccessQueue.then(run);
+  deviceAccessQueue = currentTask.catch(() => {}); // continue queue on error
+  return currentTask;
 }
 
 /**
@@ -191,15 +201,15 @@ async function createCredential(options) {
   const device = await resolveDevice();
   const { clientDataJSON, clientDataHash } = prepareClientData("webauthn.create", options.challenge, options.origin);
 
-  // We use hex input with -h flag for compatibility.
+  // We use standard base64 for hashes and credential IDs.
   const inputLines = [
-    clientDataHash.toString("hex"),
+    clientDataHash.toString("base64"),
     sanitizeForFido2(options.rpId),
     sanitizeForFido2(options.userName),
-    Buffer.from(base64urlDecode(options.userId)).toString("hex"),
+    base64urlDecode(options.userId).toString("base64"),
   ];
 
-  const args = ["-M", "-h"];
+  const args = ["-M"];
   if (options.authenticatorSelection?.residentKey === "required") {
     args.push("-r");
   }
@@ -266,27 +276,29 @@ async function getAssertion(options) {
   const device = await resolveDevice();
   const { clientDataJSON, clientDataHash } = prepareClientData("webauthn.get", options.challenge, options.origin);
 
-  const headerLines = [clientDataHash.toString("hex"), sanitizeForFido2(options.rpId)];
+  const headerLines = [clientDataHash.toString("base64"), sanitizeForFido2(options.rpId)];
   const credIds = [];
   if (options.allowCredentials && options.allowCredentials.length > 0) {
     for (const cred of options.allowCredentials) {
-      credIds.push(Buffer.from(base64urlDecode(cred.id)).toString("hex"));
+      credIds.push(base64urlDecode(cred.id).toString("base64"));
     }
   }
 
   // -r enables resident/discoverable credential mode
-  const args = ["-G", "-h", "-r"];
+  const args = ["-G", "-r"];
   const needsPin = options.userVerification === "required" || options.userVerification === "preferred";
   if (needsPin) {
     args.push("-v");
   }
 
-  let pin = null;
   if (needsPin && options.pinCallback) {
     try {
       pin = await options.pinCallback();
+      if (!pin || pin.trim().length === 0) {
+        throw new Error("Empty PIN submitted");
+      }
     } catch (err) {
-      throw new Error("NotAllowedError: PIN entry cancelled by user");
+      throw new Error(`NotAllowedError: PIN entry failed or cancelled: ${err.message}`);
     }
   }
 

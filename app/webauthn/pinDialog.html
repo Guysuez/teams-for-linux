@@ -26,14 +26,22 @@
       </div>
     </form>
     <script>
+      const pinInput = document.getElementById("pin");
       document.getElementById("pin-form").addEventListener("submit", (event) => {
         event.preventDefault();
-        const pin = document.getElementById("pin").value;
-        if (pin) globalThis.api.submitPin(pin);
+        const pin = pinInput.value;
+        console.log(`[PIN_UI] Submitting PIN of length: ${pin.length}`);
+        if (pin.length > 0) {
+          globalThis.api.submitPin(pin);
+        } else {
+          alert("Please enter a PIN.");
+        }
       });
       document.getElementById("cancel-btn").addEventListener("click", () => {
         globalThis.api.cancelPin();
       });
+      // Force focus
+      window.onload = () => pinInput.focus();
     </script>
   </body>
 </html>
